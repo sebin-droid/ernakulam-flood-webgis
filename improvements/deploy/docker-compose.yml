@@ -1,0 +1,52 @@
+# Online deployment of the v2 web app: database, GeoServer, API + web pages, and HTTPS.
+# Usage (on the server, in this folder):  cp .env.example .env  ->  edit .env  ->  docker compose up -d
+services:
+  db:
+    # PostGIS + pgRouting. Check https://hub.docker.com/r/pgrouting/pgrouting/tags for the current tag.
+    image: pgrouting/pgrouting:15-3.4-3.6.1
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${DB_NAME}
+      POSTGRES_USER: ${DB_USER}
+      POSTGRES_PASSWORD: ${DB_PASSWORD}
+    volumes:
+      - dbdata:/var/lib/postgresql/data
+      - ./db-init:/docker-entrypoint-initdb.d:ro   # put ernakulam_flood_v2.sql (pg_dump) here; loaded on first start
+
+  geoserver:
+    image: kartoza/geoserver:2.25.2
+    restart: unless-stopped
+    environment:
+      GEOSERVER_ADMIN_USER: admin
+      GEOSERVER_ADMIN_PASSWORD: ${GEOSERVER_ADMIN_PASSWORD}
+    volumes:
+      - geoserver_data:/opt/geoserver/data_dir
+      - ./rasters:/opt/rasters:ro                  # flood_probability*.tif, flood_uncertainty.tif
+
+  api:
+    build: ../web_v2
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      DB_HOST: db
+      DB_PORT: 5432
+      GEOSERVER_URL: http://geoserver:8080/geoserver
+    volumes:
+      - uploads:/app/backend/uploads
+    depends_on: [db, geoserver]
+
+  caddy:
+    # Automatic HTTPS certificate for your domain (needed for phone GPS)
+    image: caddy:2
+    restart: unless-stopped
+    ports: ["80:80", "443:443"]
+    command: caddy reverse-proxy --from ${DOMAIN} --to api:8000
+    volumes:
+      - caddy_data:/data
+    depends_on: [api]
+
+volumes:
+  dbdata:
+  geoserver_data:
+  uploads:
+  caddy_data:

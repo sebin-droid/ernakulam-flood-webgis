@@ -1,0 +1,294 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Flood Admin Dashboard</title>
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+  <link rel="stylesheet" href="css/style.css?v=20261114a">
+</head>
+<body>
+  <header>
+    <h1>Admin Dashboard</h1>
+    <nav>
+      <a href="index.html">Map</a>
+      <a href="report.html">Report</a>
+      <a href="admin.html" class="active">Admin</a>
+      <a href="#" id="logout" class="hidden">Log out</a>
+    </nav>
+  </header>
+
+  <section id="login" class="card login">
+    <label for="token">Admin password</label>
+    <input type="password" id="token">
+    <button class="block" id="login-btn">Log in</button>
+    <div class="msg" id="login-msg"></div>
+  </section>
+
+  <main id="dashboard" class="admin-page hidden">
+    <div class="stats" id="stats"></div>
+
+    <div class="admin-grid">
+      <div id="admin-map"></div>
+      <div>
+        <div class="toolbar">
+          <label for="filter" style="margin:0">Show:</label>
+          <select id="filter">
+            <option value="all">All reports</option>
+            <option value="pending" selected>Pending</option>
+            <option value="verified">Verified</option>
+            <option value="rejected">Rejected</option>
+            <option value="resolved">Resolved</option>
+          </select>
+          <button class="secondary" id="refresh">↻ Refresh</button>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>#</th><th>Time</th><th>Severity</th><th>Depth</th><th>Risk</th><th>ML prob.</th><th>Status</th><th>Actions</th></tr>
+            </thead>
+            <tbody id="rows"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+
+    <section class="zones-section">
+      <h2>Zones at risk in a future flood</h2>
+      <p class="note">
+        <b>RF flood area</b> = the Random Forest model (trained on the 2018, 2019, 2021 and 2024 floods) gives more than 50% flood probability.
+        <b>GIS high risk</b> = QGIS overlay classes 4–5. People: WorldPop 2020. Zones are the areas around each OSM town or village.
+        Click a row to zoom to the zone.
+      </p>
+      <div class="stats" id="zone-totals"></div>
+      <div class="table-wrap zones-table">
+        <table>
+          <thead>
+            <tr><th>#</th><th>Zone</th><th>People</th><th>People in RF flood area</th><th>% of people</th>
+                <th>Buildings in GIS high risk</th><th>Roads in GIS high risk</th><th>RF flood area</th></tr>
+          </thead>
+          <tbody id="zone-rows"></tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+  <script src="js/common.js?v=20261114c"></script>
+  <script>
+    let token = sessionStorage.getItem('adminToken') || '';
+    let map, reportsLayer;
+    const markers = {};
+
+    async function api(path, options = {}) {
+      const res = await fetch(path, {
+        ...options,
+        headers: { 'Content-Type': 'application/json', 'X-Admin-Token': token, ...(options.headers || {}) },
+      });
+      if (res.status === 401) { logout(); throw new Error('Wrong admin password'); }
+      if (!res.ok && res.status !== 204) throw new Error((await res.json()).detail || 'Request failed');
+      return res.status === 204 ? null : res.json();
+    }
+
+    // Login just checks the token against a harmless admin call.
+    async function login() {
+      token = document.getElementById('token').value;
+      try {
+        await api('/api/reports/0', { method: 'PATCH', body: JSON.stringify({ status: 'pending' }) });
+      } catch (e) {
+        if (e.message === 'Wrong admin password') {
+          const m = document.getElementById('login-msg');
+          m.textContent = e.message; m.className = 'msg err';
+          return;
+        }
+        // "Report not found" means the token was accepted.
+      }
+      sessionStorage.setItem('adminToken', token);
+      showDashboard();
+    }
+
+    function logout() {
+      sessionStorage.removeItem('adminToken');
+      token = '';
+      document.getElementById('dashboard').classList.add('hidden');
+      document.getElementById('logout').classList.add('hidden');
+      document.getElementById('login').classList.remove('hidden');
+    }
+
+    function showDashboard() {
+      document.getElementById('login').classList.add('hidden');
+      document.getElementById('dashboard').classList.remove('hidden');
+      document.getElementById('logout').classList.remove('hidden');
+      if (!map) {
+        map = L.map('admin-map');
+        map.fitBounds(STUDY_AREA_BOUNDS);
+        const bases = baseLayers();
+        bases['OpenStreetMap'].addTo(map);
+        const risk = wmsLayer('flood_risk_zones', 0.5).addTo(map);
+        const ml = wmsLayer('flood_probability_v2', 1, 'flood_v2');
+        reportsLayer = L.layerGroup().addTo(map);
+        layerControl = L.control.layers(bases, { 'Flood risk zones': risk, 'RF flood risk (Random Forest)': ml, 'Reports': reportsLayer }).addTo(map);
+        loadZones().catch(e => { document.getElementById('zone-rows').innerHTML = `<tr><td colspan="8">${escapeHtml(e.message)}</td></tr>`; });
+      }
+      refresh();
+    }
+
+    // ---------- zone-wise exposure ----------
+    let layerControl, zoneLayer;
+
+    async function loadZones() {
+      const data = await api('/api/zones');
+      const zones = data.features.map(f => f.properties);
+      const sum = k => zones.reduce((a, z) => a + (z[k] || 0), 0);
+
+      const tiles = [
+        [zones.length, 'Zones'],
+        [num(sum('people')), 'People in study area'],
+        [num(sum('people_future')), 'People in RF flood area'],
+        [num(sum('people_gis_high')), 'People in GIS high-risk zones'],
+        [num(sum('buildings_gis_high')), 'Buildings in GIS high-risk zones'],
+        [`${sum('future_flood_km2').toFixed(0)} km²`, 'RF flood area (> 50%)'],
+      ];
+      document.getElementById('zone-totals').innerHTML = tiles
+        .map(([v, l]) => `<div class="stat"><div class="value">${v}</div><div class="label">${l}</div></div>`).join('');
+
+      zoneLayer = zonesLayer(data);
+      layerControl.addOverlay(zoneLayer, 'Zones: % of people at risk');
+
+      const legend = zoneLegend();
+      map.on('overlayadd', e => { if (e.layer === zoneLayer) legend.addTo(map); });
+      map.on('overlayremove', e => { if (e.layer === zoneLayer) legend.remove(); });
+      zoneLayer.addTo(map);   // shown by default; the layer control's checkbox follows it
+      legend.addTo(map);
+      map.fitBounds(zoneLayer.getBounds());
+
+      const byId = {};
+      zoneLayer.eachLayer(l => { byId[l.feature.properties.id] = l; });
+      document.getElementById('zone-rows').innerHTML = '';
+      zones.forEach(z => {
+        const tr = document.createElement('tr');
+        tr.innerHTML = `
+          <td>${z.rank}</td>
+          <td><i class="swatch" style="background:${zoneColor(shareAtRisk(z))}"></i>${escapeHtml(z.name)}</td>
+          <td>${num(z.people)}</td>
+          <td><b>${num(z.people_future)}</b></td>
+          <td>${shareAtRisk(z).toFixed(1)}%</td>
+          <td>${num(z.buildings_gis_high)} / ${num(z.buildings)}</td>
+          <td>${(z.roads_gis_high_km || 0).toFixed(1)} km</td>
+          <td>${(z.future_flood_km2 || 0).toFixed(1)} km²</td>`;
+        tr.addEventListener('click', () => {
+          if (!map.hasLayer(zoneLayer)) zoneLayer.addTo(map);
+          const layer = byId[z.id];
+          map.fitBounds(layer.getBounds());
+          layer.openPopup();
+          window.scrollTo({ top: 0, behavior: 'smooth' });
+        });
+        document.getElementById('zone-rows').appendChild(tr);
+      });
+    }
+
+    async function loadStats() {
+      const s = await api('/api/stats');
+      const st = s.reports_by_status;
+      const total = Object.values(st).reduce((a, b) => a + b, 0);
+      const vulnB = s.buildings_by_risk.filter(r => r.risk >= 4).reduce((a, r) => a + r.buildings, 0);
+      const vulnR = s.roads_by_risk.filter(r => r.risk >= 4).reduce((a, r) => a + r.length_km, 0);
+      const tiles = [
+        [total, 'Total reports'],
+        [st.pending || 0, 'Pending'],
+        [st.verified || 0, 'Verified'],
+        [st.rejected || 0, 'Rejected'],
+        [vulnB.toLocaleString(), 'Buildings at very high/extreme risk'],
+        [`${Math.round(vulnR).toLocaleString()} km`, 'Roads at very high/extreme risk'],
+      ];
+      document.getElementById('stats').innerHTML = tiles
+        .map(([v, l]) => `<div class="stat"><div class="value">${v}</div><div class="label">${l}</div></div>`).join('');
+    }
+
+    async function loadReports() {
+      const filter = document.getElementById('filter').value;
+      const data = await api(`/api/reports?status=${filter}`);
+      const rows = document.getElementById('rows');
+      reportsLayer.clearLayers();
+      rows.innerHTML = '';
+
+      if (!data.features.length) {
+        rows.innerHTML = '<tr><td colspan="8">No reports.</td></tr>';
+        return;
+      }
+
+      data.features.forEach(f => {
+        const p = f.properties;
+        const [lon, lat] = f.geometry.coordinates;
+        const m = reportMarker(f, L.latLng(lat, lon)).bindPopup(reportPopup(p)).addTo(reportsLayer);
+        markers[p.id] = m;
+
+        const tr = document.createElement('tr');
+        tr.innerHTML = `
+          <td>${p.id}</td>
+          <td>${new Date(p.created_at).toLocaleString()}</td>
+          <td>${escapeHtml(p.severity)}</td>
+          <td>${p.depth_cm ?? '–'}</td>
+          <td>${p.risk ? RISK_LABELS[p.risk] : '–'}</td>
+          <td>${formatProbability(p.ml_probability)}</td>
+          <td><span class="badge ${p.status}">${p.status}</span>
+            ${p.status === 'verified' ? `<br><small>${p.on_map ? 'on public map' : 'hidden from map'}</small>` : ''}
+            ${p.needs_review ? `<br><span class="flag" title="${escapeHtml(p.review_reason)}">⚠ check</span>` : ''}</td>
+          <td><div class="actions">
+            <button class="btn-ok" data-act="verified">Verify</button>
+            ${p.status === 'verified' ? `<button class="secondary" data-act="map">${p.on_map ? 'Hide from map' : 'Show on map'}</button>` : ''}
+            <button class="btn-reject" data-act="rejected">Reject</button>
+            <button class="btn-resolve" data-act="resolved">Resolved</button>
+            <button class="secondary" data-act="delete">Delete</button>
+          </div></td>`;
+        tr.addEventListener('click', e => {
+          if (e.target.dataset.act === 'map') return setOnMap(p.id, !p.on_map);
+          if (e.target.dataset.act) return handleAction(p.id, e.target.dataset.act);
+          document.querySelectorAll('tr.selected').forEach(r => r.classList.remove('selected'));
+          tr.classList.add('selected');
+          map.setView([lat, lon], 16);
+          m.openPopup();
+        });
+        rows.appendChild(tr);
+      });
+    }
+
+    async function handleAction(id, act) {
+      try {
+        if (act === 'delete') {
+          if (!confirm(`Delete report #${id}? This cannot be undone.`)) return;
+          await api(`/api/reports/${id}`, { method: 'DELETE' });
+        } else {
+          const note = act === 'rejected' ? prompt('Reason for rejecting (optional):') : null;
+          await api(`/api/reports/${id}`, { method: 'PATCH', body: JSON.stringify({ status: act, admin_note: note }) });
+        }
+        refresh();
+      } catch (e) {
+        alert(e.message);
+      }
+    }
+
+    async function setOnMap(id, onMap) {
+      try {
+        await api(`/api/reports/${id}/map`, { method: 'PATCH', body: JSON.stringify({ on_map: onMap }) });
+        refresh();
+      } catch (e) {
+        alert(e.message);
+      }
+    }
+
+    function refresh() {
+      loadStats().catch(e => alert(e.message));
+      loadReports().catch(e => alert(e.message));
+    }
+
+    document.getElementById('login-btn').addEventListener('click', login);
+    document.getElementById('token').addEventListener('keydown', e => { if (e.key === 'Enter') login(); });
+    document.getElementById('logout').addEventListener('click', e => { e.preventDefault(); logout(); });
+    document.getElementById('filter').addEventListener('change', loadReports);
+    document.getElementById('refresh').addEventListener('click', refresh);
+
+    if (token) showDashboard();
+  </script>
+</body>
+</html>

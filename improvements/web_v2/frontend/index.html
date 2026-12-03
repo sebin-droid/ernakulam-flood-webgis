@@ -1,0 +1,141 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Ernakulam Flood Risk Map</title>
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+  <link rel="stylesheet" href="css/style.css">
+</head>
+<body class="map-page">
+  <header>
+    <h1>Ernakulam Flood Risk Map</h1>
+    <nav>
+      <a href="index.html" class="active">Map</a>
+      <a href="report.html">Report flooding</a>
+      <a href="admin.html">Admin</a>
+    </nav>
+  </header>
+  <div id="map"></div>
+
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+  <script src="js/common.js"></script>
+  <script>
+    const map = L.map('map');
+    map.fitBounds(STUDY_AREA_BOUNDS);
+
+    const bases = baseLayers();
+    bases['OpenStreetMap'].addTo(map);
+
+    const overlays = {
+      'Flood risk zones (GIS overlay)': wmsLayer('flood_risk_zones', 0.75).addTo(map),
+      'ML flood probability v1 (2018 only)': wmsLayer('flood_probability'),
+      'ML flood probability v2 (retrained)': wmsLayer('flood_probability_v2', 1, 'flood_v2'),
+      'Model uncertainty': wmsLayer('flood_uncertainty', 1, 'flood_v2'),
+      'Vulnerable roads': wmsLayer('vulnerable_roads').addTo(map),
+      'Vulnerable buildings': wmsLayer('vulnerable_buildings'),
+      'Rivers': wmsLayer('rivers').addTo(map),
+      'Study area boundary': wmsLayer('boundary'),
+    };
+
+    const reportsLayer = L.geoJSON(null, {
+      pointToLayer: reportMarker,
+      onEachFeature: (f, layer) => layer.bindPopup(reportPopup(f.properties)),
+    }).addTo(map);
+    overlays['Verified flood reports'] = reportsLayer;
+
+    // Shelters from OpenStreetMap: green = in a low/moderate risk zone, grey = inside a risk zone
+    const sheltersLayer = L.geoJSON(null, {
+      pointToLayer: (f, latlng) => L.circleMarker(latlng, {
+        radius: 6, weight: 1.5, color: '#fff', fillOpacity: 0.95, bubblingMouseEvents: false,
+        fillColor: f.properties.safe ? '#1a9850' : '#7f8c8d',
+      }),
+      onEachFeature: (f, layer) => layer.bindPopup(
+        `<b>${escapeHtml(f.properties.name || 'Unnamed')}</b><br>${escapeHtml(f.properties.kind)}<br>` +
+        `Flood risk here: ${f.properties.risk ? RISK_LABELS[f.properties.risk] : '–'}` +
+        (f.properties.safe ? '<br><b>Safe shelter</b>' : '')),
+    });
+    overlays['Shelters (OSM)'] = sheltersLayer;
+    fetch('/api/shelters').then(r => r.json()).then(d => sheltersLayer.addData(d)).catch(() => {});
+
+    const routeLayer = L.layerGroup().addTo(map);
+    window.routeToShelter = async (lat, lon) => {
+      routeLayer.clearLayers();
+      map.closePopup();
+      try {
+        const res = await fetch(`/api/route-to-shelter?lat=${lat}&lon=${lon}`);
+        const d = await res.json();
+        if (!res.ok) throw new Error(d.detail);
+        const line = L.geoJSON(d.route, { style: { color: '#0b6aa2', weight: 6, opacity: 0.85 } }).addTo(routeLayer);
+        L.circleMarker([lat, lon], { radius: 7, color: '#fff', weight: 2, fillColor: '#0b6aa2', fillOpacity: 1 }).addTo(routeLayer);
+        L.marker([d.shelter.lat, d.shelter.lon]).addTo(routeLayer)
+          .bindPopup(`<b>${escapeHtml(d.shelter.name || 'Shelter')}</b> (${escapeHtml(d.shelter.kind)})<br>` +
+            `Route: ${d.length_km} km, of which ${d.high_risk_km} km on high-risk roads`).openPopup();
+        map.fitBounds(line.getBounds(), { padding: [40, 40] });
+      } catch (err) {
+        alert(err.message);
+      }
+    };
+
+    L.control.layers(bases, overlays, { collapsed: window.innerWidth < 700, position: 'topleft' }).addTo(map);
+    L.control.scale({ position: 'bottomleft' }).addTo(map);
+
+    // Click anywhere to see the flood risk and ML prediction for that spot
+    map.on('click', async e => {
+      const { lat, lng } = e.latlng;
+      const popup = L.popup().setLatLng(e.latlng).setContent('Checking flood risk…').openOn(map);
+      try {
+        const res = await fetch(`/api/predict?lat=${lat}&lon=${lng}`);
+        const d = await res.json();
+        if (!res.ok) throw new Error(d.detail);
+        popup.setContent(`<b>Flood risk at this point</b><br>
+          GIS risk zone: ${d.risk ? `${d.risk} – ${RISK_LABELS[d.risk]}` : '–'}<br>
+          ML flood probability: <b>${formatProbability(d.ml_probability)}</b><br>
+          <small>${d.ml_model}</small><br>
+          <button class="popup-btn" onclick="routeToShelter(${lat}, ${lng})">Route to nearest safe shelter</button>`);
+      } catch (err) {
+        popup.setContent(err.message);
+      }
+    });
+
+    const legend = L.control({ position: 'bottomright' });
+    legend.onAdd = () => {
+      const div = L.DomUtil.create('div', 'legend');
+      div.innerHTML = '<h4>Flood risk</h4>' +
+        [5, 4, 3, 2, 1].map(r => `<i style="background:${RISK_COLORS[r]}"></i>${RISK_LABELS[r]}`).join('<br>') +
+        '<h4 style="margin-top:8px">ML flood probability</h4>' +
+        '<i style="width:110px;background:linear-gradient(to right,#c6dbef,#6baed6,#fd8d3c,#e31a1c,#67000d)"></i>' +
+        '<br><span style="display:flex;justify-content:space-between;width:110px"><span>20%</span><span>100%</span></span>' +
+        '<h4 style="margin-top:8px">Reports (severity)</h4>' +
+        Object.entries(SEVERITY_COLORS).map(([s, c]) => `<i style="background:${c};border-radius:50%"></i>${s}`).join('<br>') +
+        '<h4 style="margin-top:8px">Shelters</h4>' +
+        '<i style="background:#1a9850;border-radius:50%"></i>safe<br><i style="background:#7f8c8d;border-radius:50%"></i>in risk zone';
+      return div;
+    };
+    legend.addTo(map);
+
+    // Rain early warning: 3-day forecast with IMD heavy-rain levels
+    const alertBox = L.control({ position: 'topright' });
+    alertBox.onAdd = () => L.DomUtil.create('div', 'legend alert-box');
+    alertBox.addTo(map);
+    fetch('/api/alerts').then(r => r.json()).then(a => {
+      const box = alertBox.getContainer();
+      box.classList.toggle('alert-on', a.alert);
+      box.innerHTML = `<h4>Rain forecast</h4>${escapeHtml(a.message)}<div class="rain-days">` +
+        a.days.map(d => `<span title="${d.level || 'no warning'}"><i style="background:${d.color}"></i>` +
+          `${d.date.slice(5)}: ${Math.round(d.rain_mm)} mm</span>`).join('') + '</div>';
+    }).catch(() => alertBox.getContainer().remove());
+
+    async function loadReports() {
+      try {
+        const res = await fetch('/api/reports?status=verified');
+        reportsLayer.clearLayers().addData(await res.json());
+      } catch (e) {
+        console.error('Could not load reports', e);
+      }
+    }
+    loadReports();
+    setInterval(loadReports, 60000);
+  </script>
+</body>
+</html>

@@ -1,0 +1,168 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Report Flooding</title>
+  <link rel="manifest" href="manifest.json">
+  <meta name="theme-color" content="#0b6aa2">
+  <link rel="apple-touch-icon" href="icons/icon-192.png">
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+  <link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+  <header>
+    <h1 data-i18n="title">Report Flooding</h1>
+    <nav>
+      <a href="index.html" data-i18n="nav_map">Map</a>
+      <a href="report.html" class="active" data-i18n="nav_report">Report</a>
+      <button type="button" class="lang-btn" id="lang-btn" data-i18n="lang_button">മലയാളം</button>
+    </nav>
+  </header>
+
+  <main class="form-page">
+    <form id="report-form" class="card">
+      <label data-i18n="location">1. Your location</label>
+      <button type="button" id="gps-btn" class="secondary" data-i18n="gps_button">📍 Use my GPS location</button>
+      <div class="gps-status" id="gps-status" data-i18n="gps_hint">Tap the button, or tap the map to place the marker.</div>
+      <div id="pick-map"></div>
+
+      <label data-i18n="severity">2. How serious is it?</label>
+      <div class="severity-options">
+        <input type="radio" name="severity" id="sev-low" value="low"><label for="sev-low" data-i18n="sev_low">Low</label>
+        <input type="radio" name="severity" id="sev-medium" value="medium"><label for="sev-medium" data-i18n="sev_medium">Medium</label>
+        <input type="radio" name="severity" id="sev-high" value="high"><label for="sev-high" data-i18n="sev_high">High</label>
+        <input type="radio" name="severity" id="sev-severe" value="severe"><label for="sev-severe" data-i18n="sev_severe">Severe</label>
+      </div>
+
+      <label for="depth" data-i18n="depth">3. Water depth (cm)</label>
+      <input type="number" id="depth" name="depth_cm" min="0" max="1000" data-i18n-ph="depth_ph">
+
+      <label for="photo" data-i18n="photo">4. Photo</label>
+      <input type="file" id="photo" name="photo" accept="image/*" capture="environment">
+
+      <label for="description" data-i18n="description">5. Description</label>
+      <textarea id="description" name="description" data-i18n-ph="description_ph"></textarea>
+
+      <label for="name" data-i18n="name">Your name (optional)</label>
+      <input type="text" id="name" name="reporter_name" maxlength="100">
+
+      <label for="phone" data-i18n="phone">Phone (optional)</label>
+      <input type="tel" id="phone" name="phone" maxlength="20">
+
+      <button type="submit" class="block" id="submit-btn" data-i18n="submit">Submit report</button>
+      <div class="msg" id="msg"></div>
+    </form>
+  </main>
+
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+  <script src="js/common.js"></script>
+  <script src="js/i18n.js"></script>
+  <script src="js/offline.js"></script>
+  <script>
+    applyLanguage();
+    document.getElementById('lang-btn').addEventListener('click', toggleLanguage);
+
+    const map = L.map('pick-map');
+    map.fitBounds(STUDY_AREA_BOUNDS);
+    baseLayers()['OpenStreetMap'].addTo(map);
+    wmsLayer('flood_risk_zones', 0.5).addTo(map);
+
+    let marker = null;
+    const status = document.getElementById('gps-status');
+
+    function setLocation(lat, lon, note) {
+      if (marker) marker.setLatLng([lat, lon]);
+      else marker = L.marker([lat, lon], { draggable: true }).addTo(map);
+      map.setView([lat, lon], 16);
+      status.textContent = `${note}: ${lat.toFixed(5)}, ${lon.toFixed(5)}`;
+      showPrediction(lat, lon);
+    }
+
+    async function showPrediction(lat, lon) {
+      try {
+        const res = await fetch(`/api/predict?lat=${lat}&lon=${lon}`);
+        const d = await res.json();
+        if (!res.ok) throw new Error(d.detail);
+        status.textContent += ` — ${t('risk_zone')}: ${d.risk ? RISK_LABELS[d.risk] : '–'}, ` +
+          `${t('probability')}: ${formatProbability(d.ml_probability)}`;
+      } catch (err) {
+        if (navigator.onLine) status.textContent += ` — ${err.message}`;
+      }
+    }
+
+    map.on('click', e => setLocation(e.latlng.lat, e.latlng.lng, '📍'));
+
+    document.getElementById('gps-btn').addEventListener('click', () => {
+      if (!navigator.geolocation) {
+        status.textContent = 'GPS is not available on this device. Tap the map instead.';
+        return;
+      }
+      status.textContent = t('getting_location');
+      navigator.geolocation.getCurrentPosition(
+        pos => setLocation(pos.coords.latitude, pos.coords.longitude, `GPS ±${Math.round(pos.coords.accuracy)} m`),
+        err => { status.textContent = `GPS: ${err.message}`; },
+        { enableHighAccuracy: true, timeout: 15000 }
+      );
+    });
+
+    const form = document.getElementById('report-form');
+    const msg = document.getElementById('msg');
+    const submitBtn = document.getElementById('submit-btn');
+
+    function showMsg(text, ok) {
+      msg.textContent = text;
+      msg.className = 'msg ' + (ok ? 'ok' : 'err');
+    }
+
+    form.addEventListener('submit', async e => {
+      e.preventDefault();
+      if (!marker) return showMsg(t('need_location'), false);
+      if (!form.severity.value) return showMsg(t('need_severity'), false);
+
+      const data = new FormData(form);
+      const { lat, lng } = marker.getLatLng();
+      data.append('lat', lat);
+      data.append('lon', lng);
+      if (!data.get('depth_cm')) data.delete('depth_cm');
+      if (!form.photo.files.length) data.delete('photo');
+
+      submitBtn.disabled = true;
+      submitBtn.textContent = t('sending');
+      try {
+        let res;
+        try {
+          res = await fetch('/api/reports', { method: 'POST', body: data });
+        } catch (networkError) {
+          await queueReport(data);  // no network: keep it on the phone
+          showMsg(t('saved_offline'), true);
+          form.reset();
+          return;
+        }
+        const body = await res.json();
+        if (!res.ok) throw new Error(body.detail || 'Submission failed');
+        const { risk, ml_probability } = body.properties;
+        showMsg(t('thanks', { id: body.properties.id }) +
+          (risk ? ` ${t('risk_zone')}: ${RISK_LABELS[risk]}` : '') +
+          (ml_probability != null ? `, ${t('probability')}: ${formatProbability(ml_probability)}` : ''), true);
+        form.reset();
+      } catch (err) {
+        showMsg(err.message, false);
+      } finally {
+        submitBtn.disabled = false;
+        submitBtn.textContent = t('submit');
+      }
+    });
+
+    // Send reports saved while offline, now and whenever the network comes back
+    async function sendQueued() {
+      const n = await flushQueue().catch(() => 0);
+      if (n) showMsg(t('queued_sent', { n }), true);
+    }
+    window.addEventListener('online', sendQueued);
+    sendQueued();
+
+    if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
+  </script>
+</body>
+</html>

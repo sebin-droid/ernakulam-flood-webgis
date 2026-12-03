@@ -1,0 +1,7 @@
+held_out_event,model,roc_auc,pr_auc,f1_at_0.5,best_f1
+flood_2018,Random Forest,0.996,0.995,0.968,0.969
+flood_2018,QGIS weighted overlay,0.919,0.881,0.838,0.883
+flood_2019,Random Forest,0.993,0.992,0.954,0.957
+flood_2019,QGIS weighted overlay,0.906,0.847,0.843,0.861
+flood_2024,Random Forest,0.99,0.985,0.966,0.973
+flood_2024,QGIS weighted overlay,0.872,0.808,0.807,0.858

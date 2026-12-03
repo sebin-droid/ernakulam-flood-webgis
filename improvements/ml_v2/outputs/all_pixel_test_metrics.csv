@@ -1,0 +1,8 @@
+model,roc_auc,pr_auc,f1_at_0.5,best_f1
+CNN,0.99,0.612,0.407,0.624
+Random Forest,0.99,0.602,0.461,0.649
+XGBoost,0.989,0.601,0.479,0.643
+U-Net,0.99,0.598,0.508,0.606
+ANN,0.986,0.567,0.407,0.587
+Logistic Regression,0.979,0.424,0.373,0.495
+QGIS weighted overlay,0.917,0.139,0.078,0.284

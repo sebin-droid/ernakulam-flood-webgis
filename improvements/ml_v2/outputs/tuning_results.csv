@@ -1,0 +1,3 @@
+model,default_pr_auc (5-fold),tuned_pr_auc (3-fold),best_params,search_s
+Random Forest,0.994,0.992,"{'n_estimators': 200, 'min_samples_leaf': 5, 'max_features': 'sqrt', 'max_depth': 30}",47
+XGBoost,0.995,0.995,"{'subsample': 1.0, 'n_estimators': 600, 'max_depth': 4, 'learning_rate': 0.05, 'colsample_bytree': 1.0}",16

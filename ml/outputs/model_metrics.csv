@@ -1,0 +1,7 @@
+model,accuracy,precision,recall,f1,roc_auc,train_s
+Logistic Regression,0.917,0.931,0.852,0.889,0.939,0.0
+Random Forest,0.939,0.949,0.893,0.92,0.991,1.1
+XGBoost,0.933,0.957,0.869,0.911,0.989,0.5
+ANN,0.919,0.918,0.87,0.894,0.941,3.7
+CNN,0.939,0.959,0.882,0.919,0.939,23.7
+QGIS weighted overlay,0.853,0.796,0.841,0.818,0.877,0.0
